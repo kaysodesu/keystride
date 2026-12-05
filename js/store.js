@@ -46,18 +46,29 @@ window.KS_Store = (function () {
     current: () => profile,
     onChange(fn) { listeners.add(fn); return () => listeners.delete(fn); },
 
-    async createProfile(firstName, username) {
+    /** Checks a first name and username without saving; returns the cleaned values. */
+    validate,
+
+    async createProfile(firstName, username, opts = {}) {
       const v = validate(firstName, username);
-      profile = withName({ ...v, created: Date.now(), scores: [], prompts: [], progress: {} });
+      profile = withName({ ...v, created: Date.now(), leaderboard: opts.leaderboard !== false, lbNames: [], scores: [], prompts: [], progress: {} });
       write();
       return profile;
     },
-    async updateProfile(firstName, username) {
+    async updateProfile(firstName, username, opts = {}) {
       const p = need();
       Object.assign(p, validate(firstName, username));
+      if (typeof opts.leaderboard === 'boolean') p.leaderboard = opts.leaderboard;
       withName(p);
       write();
       return p;
+    },
+    /** Remember a username this browser reserved on the leaderboard (so it can be released later). */
+    addLbName(name) {
+      const p = profile;
+      if (!p) return;
+      p.lbNames = p.lbNames || [];
+      if (!p.lbNames.includes(name)) { p.lbNames.push(name); try { write(); } catch {} }
     },
     async resetProfile() { profile = null; write(); },
 

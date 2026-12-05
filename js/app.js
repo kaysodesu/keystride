@@ -1,6 +1,7 @@
 /* Single-page app: routing and views. */
 (function () {
-  const { PASSAGES, COMMON_WORDS, LESSONS } = window.KS_DATA;
+  const { LEVELS, PASSAGES, COMMON_WORDS, LESSONS, gradeLevel, levelForGrade } = window.KS_DATA;
+  const LB = window.KS_LB;
   const KB = window.KS_KB, Typer = window.KS_Typer, Store = window.KS_Store;
   const view = document.getElementById('view');
   let cleanups = [];
@@ -117,22 +118,23 @@
   // ---------- Practice ----------
   function practiceView(params) {
     const u = Store.current();
-    const promptOpts = u && u.prompts.length
-      ? `<optgroup label="My prompts">${u.prompts.map(p => `<option value="prompt:${p.id}">${esc(p.title)}</option>`).join('')}</optgroup>` : '';
+    let levelPref = params.get('level') || '';
+    if (!levelPref) { try { levelPref = localStorage.getItem('ks_level') || ''; } catch {} }
+    if (levelPref && !LEVELS.some(l => l.id === levelPref)) levelPref = '';
+
     view.innerHTML = `
     <section class="page">
       <div class="page-head">
-        <div><h1>Typing practice</h1><p class="muted">Free for everyone. ${u ? 'Your scores are saved automatically.' : '<a href="#/profile">Create a profile</a> to save your scores.'}</p></div>
+        <div><h1>Typing practice</h1><p class="muted">Free for everyone. ${u ? 'Your scores are saved automatically.' : '<a href="#/profile">Create a profile</a> to save your scores and join the <a href="#/leaderboard">leaderboard</a>.'}</p></div>
       </div>
       <div class="toolbar card">
-        <label>Text
-          <select id="src">
-            <optgroup label="Words"><option value="words">Random common words</option></optgroup>
-            <optgroup label="Passages">${PASSAGES.map(p => `<option value="p:${p.id}">${esc(p.title)} · ${p.level}</option>`).join('')}</optgroup>
-            ${promptOpts}
-            <optgroup label="Other"><option value="custom">Paste my own text (one time)</option></optgroup>
+        <label>Reading level
+          <select id="lvl">
+            <option value="">All levels</option>
+            ${LEVELS.map(l => `<option value="${l.id}">${l.name} (${l.grades})</option>`).join('')}
           </select>
         </label>
+        <label>Text<select id="src"></select></label>
         <label>Time limit
           <select id="time"><option value="0">None</option><option value="30">30 seconds</option><option value="60">1 minute</option><option value="120">2 minutes</option></select>
         </label>
@@ -144,6 +146,7 @@
         <textarea id="custom-text" rows="4" placeholder="Paste or type your text here…"></textarea>
         <button class="btn" id="custom-go">Use this text</button>
       </div>
+      <div class="level-line" id="level-line"></div>
       ${statsBarHTML()}
       <div id="box"></div>
       <div id="result"></div>
@@ -151,18 +154,65 @@
       <p class="muted small center">Tip: press <kbd>Esc</kbd> to restart. Mistakes can be fixed with <kbd>Backspace</kbd>.</p>
     </section>`;
 
-    const src = $('#src'), time = $('#time'), showkb = $('#showkb');
+    const lvl = $('#lvl'), src = $('#src'), time = $('#time'), showkb = $('#showkb');
     let typer = null, kb = null, customText = '';
-    if (params.get('prompt')) src.value = 'prompt:' + params.get('prompt');
-    if (params.get('src')) src.value = params.get('src');
+    lvl.value = levelPref;
+
+    function fillSources(keep) {
+      const user = Store.current();
+      const levels = lvl.value ? LEVELS.filter(l => l.id === lvl.value) : LEVELS;
+      const promptOpts = user && user.prompts.length
+        ? `<optgroup label="My prompts">${user.prompts.map(p => {
+            const lv = levelForGrade(gradeLevel(p.text));
+            return `<option value="prompt:${p.id}">${esc(p.title)}${lv ? ' · ' + lv.name : ''}</option>`;
+          }).join('')}</optgroup>` : '';
+      src.innerHTML = `
+        ${levels.map(l => `<optgroup label="${l.name} · ${l.grades}">${PASSAGES.filter(p => p.level === l.id).map(p => `<option value="p:${p.id}">${esc(p.title)}</option>`).join('')}</optgroup>`).join('')}
+        <optgroup label="Words"><option value="words">Random common words</option></optgroup>
+        ${promptOpts}
+        <optgroup label="Other"><option value="custom">Paste my own text (one time)</option></optgroup>`;
+      if (keep && [...src.options].some(o => o.value === keep)) src.value = keep;
+    }
+    fillSources();
+    const wanted = params.get('prompt') ? 'prompt:' + params.get('prompt') : params.get('src');
+    if (wanted) {
+      // A link may point at a passage outside the remembered reading level: switch to its level.
+      const p = wanted.startsWith('p:') && PASSAGES.find(x => x.id === wanted.slice(2));
+      if (p && lvl.value !== p.level) { lvl.value = p.level; fillSources(); }
+      if ([...src.options].some(o => o.value === wanted)) src.value = wanted;
+    }
     try { const pref = localStorage.getItem('ks_showkb'); if (pref === '0') showkb.checked = false; } catch {}
 
+    const passageFor = v => (v.startsWith('p:') ? PASSAGES.find(p => p.id === v.slice(2)) : null);
     function textFor(v) {
       if (v === 'words') return randomWords(time.value === '0' ? 35 : 120);
-      if (v.startsWith('p:')) return PASSAGES.find(p => p.id === v.slice(2)).text;
-      if (v.startsWith('prompt:')) { const p = Store.getPrompt(v.slice(7)); return p ? p.text : ''; }
+      const p = passageFor(v);
+      if (p) return p.text;
+      if (v.startsWith('prompt:')) { const pr = Store.getPrompt(v.slice(7)); return pr ? pr.text : ''; }
       if (v === 'custom') return customText;
       return '';
+    }
+    /** Which leaderboard a test counts toward: a passage's level, "words", or none. */
+    function boardFor(v) {
+      const p = passageFor(v);
+      if (p) return p.level;
+      return v === 'words' ? 'words' : null;
+    }
+
+    function showLevel(text) {
+      const line = $('#level-line');
+      const p = passageFor(src.value);
+      if (p) {
+        const l = LEVELS.find(x => x.id === p.level);
+        line.innerHTML = `<span class="level-badge lv-${l.id}">${l.name}</span><span class="muted small">${l.grades} reading level</span>`;
+      } else if (src.value === 'words') {
+        line.innerHTML = '<span class="level-badge">Common words</span><span class="muted small">Everyday vocabulary, random order</span>';
+      } else if (text) {
+        const g = gradeLevel(text), l = levelForGrade(g);
+        line.innerHTML = l
+          ? `<span class="level-badge lv-${l.id}">${l.name}</span><span class="muted small">Estimated reading level: ${g >= 13 ? 'college level' : g < 1 ? 'kindergarten–grade 1' : 'grade ' + Math.round(g)}</span>`
+          : '<span class="muted small">Text is too short to estimate a reading level.</span>';
+      } else line.innerHTML = '';
     }
 
     function start() {
@@ -172,28 +222,30 @@
       $('#kbwrap').hidden = !showkb.checked;
       kb = showkb.checked ? KB.create($('#kb'), { hands: true }) : null;
       const text = textFor(src.value);
+      showLevel(text);
       if (!text) {
         $('#box').innerHTML = `<div class="typer empty">${src.value === 'custom' ? 'Paste some text above and press “Use this text”.' : 'This prompt could not be found.'}</div>`;
         if (kb) kb.home();
         paintStats({ wpm: 0, accuracy: 100, errors: 0, seconds: 0, remaining: null, progress: 0 });
         return;
       }
+      const v = src.value, label = src.options[src.selectedIndex].text;
       typer = Typer.create({
         box: $('#box'), text, keyboard: kb, timeLimit: +time.value,
         onStats: paintStats,
-        onFinish: st => showResult(st, src.options[src.selectedIndex].text),
+        onFinish: st => showResult(st, label, boardFor(v)),
       });
     }
 
-    function showResult(st, label) {
+    function showResult(st, label, board) {
       if (st.chars < 5) { $('#result').innerHTML = ''; return; }
-      const result = { wpm: st.wpm, accuracy: st.accuracy, errors: st.errors, seconds: st.seconds, chars: st.chars, source: label, kind: 'practice' };
+      const result = { wpm: st.wpm, accuracy: st.accuracy, errors: st.errors, seconds: st.seconds, chars: st.chars, source: label, kind: 'practice', board };
       const user = Store.current();
       let saveNote;
       if (user) {
         const best = Math.max(0, ...user.scores.map(s => s.wpm));
         Store.addScore(result).catch(e => toast('Score not saved: ' + e.message));
-        saveNote = st.wpm > best && user.scores.length ? `<p class="good">🎉 New personal best! (previous ${best} WPM)</p>` : '<p class="muted">Saved to your <a href="#/dashboard">dashboard</a>.</p>';
+        saveNote = st.wpm > best && best > 0 ?`<p class="good">🎉 New personal best! (previous ${best} WPM)</p>` : '<p class="muted">Saved to your <a href="#/dashboard">dashboard</a>.</p>';
       } else {
         pendingResult = result;
         saveNote = `<p class="muted">This score isn't saved yet.</p><a class="btn" href="#/profile">Create a profile to save it</a>`;
@@ -208,11 +260,19 @@
             <div><b>${Math.round(st.seconds)}s</b><span>time</span></div>
           </div>
           ${saveNote}
+          <div id="lb-note"></div>
           <button class="btn ghost" id="again">Try again</button>
         </div>`;
       $('#again').onclick = start;
       $('#result').scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+      leaderboardNote(result, $('#lb-note'));
     }
+
+    lvl.onchange = () => {
+      try { localStorage.setItem('ks_level', lvl.value); } catch {}
+      fillSources(src.value);
+      start();
+    };
 
     src.onchange = start;
     time.onchange = start;
@@ -383,8 +443,9 @@
       $('#plist').innerHTML = user.prompts.length
         ? user.prompts.map(p => {
             const words = p.text.split(/\s+/).filter(Boolean).length;
+            const lv = levelForGrade(gradeLevel(p.text));
             return `<div class="card prompt">
-              <div><h3>${esc(p.title)}</h3><p class="muted small">${words} words · added ${new Date(p.created).toLocaleDateString()}</p>
+              <div><h3>${esc(p.title)}</h3><p class="muted small">${lv ? `<span class="level-badge sm lv-${lv.id}">${lv.name}</span> ` : ''}${words} words · added ${new Date(p.created).toLocaleDateString()}</p>
               <p class="excerpt">${esc(p.text.slice(0, 160))}${p.text.length > 160 ? '…' : ''}</p></div>
               <div class="row"><a class="btn sm" href="#/practice?prompt=${p.id}">Practice</a><button class="btn ghost sm danger" data-del="${p.id}">Delete</button></div>
             </div>`;
@@ -494,34 +555,117 @@
       </div>
       <div class="card account-actions">
         <h3>Your profile</h3>
-        <p class="muted small">You're <b>${esc(u.firstName)}</b> (@${esc(u.username)}). Your scores, prompts and progress are saved in this browser on this device.</p>
+        <p class="muted small">You're <b>${esc(u.firstName)}</b> (@${esc(u.username)}). Your scores, prompts and progress are saved in this browser on this device.
+          ${u.leaderboard === false ? 'Your scores are not shown on the leaderboard.' : 'Your best scores appear on the <a href="#/leaderboard">leaderboard</a> under your username.'}</p>
         <div class="row"><a class="btn ghost sm" href="#/profile">Edit profile</a><button class="btn ghost sm" id="clear">Clear score history</button><button class="btn ghost sm danger" id="delacct">Delete profile</button></div>
       </div>
       ${discordCardHTML()}
     </section>`;
     $('#clear').onclick = async () => {
-      if (!confirm('Clear all saved scores? This cannot be undone.')) return;
+      if (!confirm('Clear all saved scores? This cannot be undone. (Leaderboard entries stay until you delete your profile.)')) return;
       try { await Store.clearScores(); toast('Scores cleared.'); route(); } catch (e) { toast(e.message); }
     };
     $('#delacct').onclick = async () => {
-      if (!confirm('Delete your profile, scores, prompts and course progress from this device? This cannot be undone.')) return;
-      try { await Store.resetProfile(); toast('Profile deleted.'); go('#/'); } catch (e) { toast(e.message); }
+      if (!confirm('Delete your profile, scores, prompts and course progress from this device, and remove your leaderboard entries? This cannot be undone.')) return;
+      try {
+        if (LB.configured) await LB.removeMine(u.lbNames || [u.username]).catch(() => {});
+        await Store.resetProfile();
+        toast('Profile deleted.');
+        go('#/');
+      } catch (e) { toast(e.message); }
     };
+  }
+
+  // ---------- Leaderboard ----------
+  /** After a practice test: send a qualifying score and show the player's rank. */
+  async function leaderboardNote(result, el) {
+    if (!LB.configured || !el) return;
+    const user = Store.current();
+    const q = LB.qualifies(result);
+    if (!user) {
+      if (q.ok) el.innerHTML = '<p class="muted small">🏆 <a href="#/profile">Create a profile</a> to put scores like this on the <a href="#/leaderboard">leaderboard</a>.</p>';
+      return;
+    }
+    if (user.leaderboard === false) return;
+    if (!q.ok) { if (result.board) el.innerHTML = `<p class="muted small">Not sent to the leaderboard: ${esc(q.why)}</p>`; return; }
+    el.innerHTML = '<p class="muted small">Sending to the leaderboard…</p>';
+    try {
+      const r = await LB.submit(result, user.username);
+      Store.addLbName(user.username);
+      const b = LB.BOARDS.find(x => x.id === result.board);
+      const link = `<a href="#/leaderboard?board=${result.board}&period=week">See leaderboard</a>`;
+      el.innerHTML = r.improved.includes(r.key)
+        ? `<p class="lb-rank">🏆 You're <b>#${r.rank}</b> on the ${esc(b.name)} leaderboard this week! ${link}</p>`
+        : `<p class="muted small">Your best ${esc(b.name)} score this week is still higher than this one. ${link}</p>`;
+    } catch (e) { el.innerHTML = `<p class="muted small">${esc(e.message)}</p>`; }
+  }
+
+  function leaderboardView(params) {
+    const u = Store.current();
+    const board = LB.BOARDS.some(b => b.id === params.get('board')) ? params.get('board') : 'all';
+    const period = params.get('period') === 'all' ? 'all' : 'week';
+    const link = (b, p) => `#/leaderboard?board=${b}&period=${p}`;
+    const R = LB.RULES;
+    view.innerHTML = `<section class="page">
+      <div class="page-head"><div>
+        <h1>Leaderboard</h1>
+        <p class="muted">The fastest typists on Keystride. Each player's best score counts.</p>
+      </div>${u ? '<a class="btn" href="#/practice">Practice to climb</a>' : '<a class="btn" href="#/profile?next=/leaderboard">Create a profile to join</a>'}</div>
+      <div class="card lb-controls">
+        <div class="chips" role="tablist" aria-label="Board">${LB.BOARDS.map(b => `<a role="tab" class="chip ${b.id === board ? 'on' : ''}" href="${link(b.id, period)}"${b.grades ? ` title="${b.grades}"` : ''}>${b.name}</a>`).join('')}</div>
+        <div class="seg" role="tablist" aria-label="Time period">
+          <a role="tab" class="${period === 'week' ? 'on' : ''}" href="${link(board, 'week')}">This week</a>
+          <a role="tab" class="${period === 'all' ? 'on' : ''}" href="${link(board, 'all')}">All time</a>
+        </div>
+      </div>
+      <div class="card" id="lb-body"><p class="muted">Loading…</p></div>
+      <p class="muted small center">Scores count from reading-level passages and common words, with at least ${R.minAccuracy}% accuracy and ${R.minSeconds}+ seconds of typing. Weeks start on Monday (UTC).
+        ${u && u.leaderboard === false ? ' You’ve chosen not to appear here — change that in <a href="#/profile">your profile</a>.' : ''}</p>
+      ${discordCardHTML()}
+    </section>`;
+
+    const body = $('#lb-body');
+    if (!LB.configured) {
+      body.innerHTML = '<div class="empty-state"><div class="ficon big">🏆</div><h3>The leaderboard is coming soon</h3><p>Keep practicing — your best scores will count once it’s switched on.</p></div>';
+      return;
+    }
+    let alive = true;
+    onCleanup(() => { alive = false; });
+    const b = LB.BOARDS.find(x => x.id === board);
+    LB.top(board, period, 50).then(rows => {
+      if (!alive) return;
+      const me = LB.myUid();
+      if (!rows.length) {
+        body.innerHTML = `<div class="empty-state"><h3>No scores yet</h3><p>Be the first on the ${esc(b.name)} board ${period === 'week' ? 'this week' : ''}! <a href="#/practice${board !== 'all' && board !== 'words' ? '?level=' + board : board === 'words' ? '?src=words' : ''}">Start a test</a>.</p></div>`;
+        return;
+      }
+      const medal = i => ['🥇', '🥈', '🥉'][i] || i + 1;
+      body.innerHTML = `<div class="table-wrap"><table class="lb-table">
+        <thead><tr><th>Rank</th><th>Player</th><th>WPM</th><th>Accuracy</th><th>Date</th></tr></thead>
+        <tbody>${rows.map((r, i) => `<tr class="${r.uid === me ? 'me' : ''}">
+          <td class="rank">${medal(i)}</td>
+          <td>${esc(r.username)}${r.uid === me ? ' <span class="you">you</span>' : ''}</td>
+          <td><b>${r.wpm}</b></td><td>${r.accuracy}%</td>
+          <td>${r.date ? r.date.toLocaleDateString([], { month: 'short', day: 'numeric' }) : ''}</td></tr>`).join('')}</tbody>
+      </table></div>`;
+    }).catch(e => { if (alive) body.innerHTML = `<p class="error">${esc(e.message)}</p>`; });
   }
 
   // ---------- Profile ----------
   function profileView(params) {
     const u = Store.current();
     const next = params.get('next') || '/dashboard';
+    const lbOn = u ? u.leaderboard !== false : true;
     view.innerHTML = `<section class="page narrow">
       <div class="card auth">
         <h1>${u ? 'Edit your profile' : 'Create your profile'}</h1>
-        <p class="muted">${u ? 'Change how your name appears on Keystride.' : 'Pick a name to save your scores, upload your own prompts and track course progress. No email or password needed.'}</p>
+        <p class="muted">${u ? 'Change how your name appears on Keystride.' : 'Pick a name to save your scores, upload your own prompts, track course progress and join the leaderboard. No email or password needed.'}</p>
         ${!u && pendingResult ? `<p class="note">Your last score (<b>${pendingResult.wpm} WPM</b>, ${pendingResult.accuracy}%) will be saved to your profile.</p>` : ''}
         <form id="pfform">
           <label>First name<input id="pf-first" autocomplete="given-name" maxlength="40" required value="${u ? esc(u.firstName) : ''}"></label>
           <label>Username<input id="pf-user" autocomplete="nickname" maxlength="24" required minlength="3" value="${u ? esc(u.username) : ''}" placeholder="e.g. speedy_typer"></label>
           <p class="muted small" style="margin:-.4rem 0 0">3–24 characters: letters, numbers, _ . -</p>
+          <label class="check lb-opt"><input type="checkbox" id="pf-lb" ${lbOn ? 'checked' : ''}> <span>Show my best scores on the public <a href="#/leaderboard">leaderboard</a>. Only your username is shown, never your first name.</span></label>
           <p class="error" id="pf-err" role="alert"></p>
           <button class="btn lg block" type="submit">${u ? 'Save changes' : 'Create profile'}</button>
         </form>
@@ -535,20 +679,37 @@
     $('#pf-first').focus();
     $('#pfform').onsubmit = async e => {
       e.preventDefault();
-      const err = $('#pf-err');
+      const err = $('#pf-err'), btn = $('#pfform button[type=submit]');
       err.textContent = '';
+      btn.disabled = true;
       try {
+        const { firstName, username } = Store.validate($('#pf-first').value, $('#pf-user').value);
+        const leaderboard = $('#pf-lb').checked;
+        // Reserve the username on the leaderboard first, so two players can't share one.
+        // If the leaderboard can't be reached, carry on: it's reserved on the next qualifying score.
+        if (LB.configured && leaderboard && (!u || u.username !== username || u.leaderboard === false)) {
+          let claim = 'ok';
+          try { claim = await LB.claimUsername(username); } catch {}
+          if (claim === 'taken') throw new Error('That username is already taken on the leaderboard. Pick another, or untick the leaderboard box.');
+          if (claim === 'ok' && u) Store.addLbName(username);
+        }
         if (u) {
-          await Store.updateProfile($('#pf-first').value, $('#pf-user').value);
+          await Store.updateProfile(firstName, username, { leaderboard });
           toast('Profile updated.');
           go('#/dashboard');
           return;
         }
-        const p = await Store.createProfile($('#pf-first').value, $('#pf-user').value);
-        if (pendingResult) { await Store.addScore(pendingResult).catch(() => {}); pendingResult = null; toast(`Welcome, ${p.firstName}! Your score was saved.`); }
-        else toast(`Welcome, ${p.firstName}!`);
+        const p = await Store.createProfile(firstName, username, { leaderboard });
+        if (LB.configured && leaderboard) Store.addLbName(username);
+        if (pendingResult) {
+          const r = pendingResult;
+          pendingResult = null;
+          await Store.addScore(r).catch(() => {});
+          if (LB.configured && leaderboard && LB.qualifies(r).ok) LB.submit(r, username).catch(() => {});
+          toast(`Welcome, ${p.firstName}! Your score was saved.`);
+        } else toast(`Welcome, ${p.firstName}!`);
         go('#' + next);
-      } catch (ex) { err.textContent = ex.message; }
+      } catch (ex) { err.textContent = ex.message; btn.disabled = false; }
     };
   }
 
@@ -559,6 +720,7 @@
     '/course': courseView,
     '/prompts': promptsView,
     '/dashboard': dashboardView,
+    '/leaderboard': leaderboardView,
     '/profile': profileView,
     '/login': profileView,
     '/signup': profileView,

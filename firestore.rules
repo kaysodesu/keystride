@@ -1,0 +1,47 @@
+rules_version = '2';
+
+// Keystride leaderboard rules.
+// Copy everything into Firebase console → Firestore Database → Rules, then press Publish.
+//
+// - Anyone can read the leaderboard.
+// - Each browser signs in anonymously, and can only write its own entries.
+// - A username belongs to the first browser that claims it.
+// - An entry can only be replaced by a higher WPM.
+// - Scores must be realistic: 1–250 WPM, 90%+ accuracy, at least 15 seconds.
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    function signedIn() { return request.auth != null; }
+
+    match /usernames/{name} {
+      allow read: if true;
+      allow create: if signedIn()
+        && name.matches('^[a-z0-9_.-]{3,24}$')
+        && request.resource.data.keys().hasOnly(['uid'])
+        && request.resource.data.uid == request.auth.uid;
+      allow delete: if signedIn() && resource.data.uid == request.auth.uid;
+    }
+
+    match /leaderboards/{board}/entries/{uid} {
+      allow read: if true;
+
+      allow create, update: if signedIn()
+        && request.auth.uid == uid
+        && board.matches('^(all|words|k2|g35|g68|g912|adult)_(all|[0-9]{4}-W[0-9]{2})$')
+        && request.resource.data.keys().hasOnly(['username', 'wpm', 'accuracy', 'seconds', 'date'])
+        && request.resource.data.username is string
+        && request.resource.data.username.matches('^[A-Za-z0-9_.-]{3,24}$')
+        && get(/databases/$(database)/documents/usernames/$(request.resource.data.username.lower())).data.uid == request.auth.uid
+        && request.resource.data.wpm is int
+        && request.resource.data.wpm >= 1 && request.resource.data.wpm <= 250
+        && request.resource.data.accuracy is number
+        && request.resource.data.accuracy >= 90 && request.resource.data.accuracy <= 100
+        && request.resource.data.seconds is number
+        && request.resource.data.seconds >= 15
+        && request.resource.data.date == request.time
+        && (resource == null || request.resource.data.wpm > resource.data.wpm);
+
+      allow delete: if signedIn() && request.auth.uid == uid;
+    }
+  }
+}
